@@ -12,13 +12,11 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
 import org.apache.logging.log4j.LogManager;
@@ -47,13 +45,6 @@ import reactor.util.annotation.NonNull;
  */
 public class SearchQueryRecord implements ToXContentObject, Writeable {
     private static final Logger log = LogManager.getLogger(SearchQueryRecord.class);
-
-    /** Attributes added for SQL/PPL queries. Older nodes fail on unknown attribute names, so they don't get these. */
-    private static final Set<Attribute> QUERY_SOURCE_ATTRIBUTES = EnumSet.of(
-        Attribute.QUERY_SOURCE,
-        Attribute.QUERY_TEXT,
-        Attribute.CHILD_SEARCHES
-    );
     private final long timestamp;
     private final Map<MetricType, Measurement> measurements;
     private final Map<Attribute, Object> attributes;
@@ -760,20 +751,7 @@ public class SearchQueryRecord implements ToXContentObject, Writeable {
         } else {
             out.writeMap(measurements, (stream, metricType) -> MetricType.writeTo(out, metricType), StreamOutput::writeGenericValue);
         }
-        // Older nodes fail on attribute names they don't know (see QUERY_SOURCE_ATTRIBUTES).
-        final Map<Attribute, Object> attributesToWrite;
-        if (out.getVersion().onOrAfter(Version.V_3_11_0)) {
-            attributesToWrite = attributes;
-        } else {
-            attributesToWrite = new HashMap<>(attributes);
-            // A SQL/PPL query's text is in QUERY_TEXT, so an older node gets its record without it.
-            attributesToWrite.keySet().removeAll(QUERY_SOURCE_ATTRIBUTES);
-        }
-        out.writeMap(
-            attributesToWrite,
-            (stream, attribute) -> Attribute.writeTo(out, attribute),
-            (stream, attributeValue) -> Attribute.writeValueTo(out, attributeValue)
-        );
+        Attribute.writeAttributeMap(out, attributes);
     }
 
     /**
