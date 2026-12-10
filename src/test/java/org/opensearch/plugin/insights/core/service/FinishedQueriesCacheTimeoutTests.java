@@ -148,6 +148,38 @@ public class FinishedQueriesCacheTimeoutTests extends OpenSearchTestCase {
         cache.stop();
     }
 
+    public void testCapturedStatusFollowsTheFailedAndCancelledAttributes() {
+        FinishedQueriesCache cache = createCache();
+        cache.activate();
+
+        SearchQueryRecord failed = createSearchQueryRecord();
+        failed.addAttribute(Attribute.FAILED, true);
+        cache.capture(failed, 1L);
+
+        // A cancelled search is listed as cancelled whether it failed or returned partial results.
+        SearchQueryRecord cancelledAndFailed = createSearchQueryRecord();
+        cancelledAndFailed.addAttribute(Attribute.FAILED, true);
+        cancelledAndFailed.addAttribute(Attribute.IS_CANCELLED, true);
+        cache.capture(cancelledAndFailed, 2L);
+
+        SearchQueryRecord cancelledWithPartialResults = createSearchQueryRecord();
+        cancelledWithPartialResults.addAttribute(Attribute.IS_CANCELLED, true);
+        cache.capture(cancelledWithPartialResults, 3L);
+
+        SearchQueryRecord notCancelled = createSearchQueryRecord();
+        notCancelled.addAttribute(Attribute.IS_CANCELLED, false);
+        cache.capture(notCancelled, 4L);
+
+        // Newest first.
+        List<FinishedQueryRecord> results = cache.getFinishedQueriesIfActive();
+        assertEquals(4, results.size());
+        assertEquals("completed", results.get(0).getStatus());
+        assertEquals("cancelled", results.get(1).getStatus());
+        assertEquals("cancelled", results.get(2).getStatus());
+        assertEquals("failed", results.get(3).getStatus());
+        cache.stop();
+    }
+
     public void testGetFinishedQueriesReturnsRecordsInDescendingOrder() {
         FinishedQueriesCache cache = createCache();
         cache.activate();
