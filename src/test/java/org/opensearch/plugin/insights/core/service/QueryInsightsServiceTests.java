@@ -20,6 +20,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 import static org.opensearch.cluster.metadata.IndexMetadata.SETTING_CREATION_DATE;
 import static org.opensearch.plugin.insights.core.service.QueryInsightsService.QUERY_INSIGHTS_INDEX_TAG_NAME;
@@ -33,6 +34,9 @@ import static org.opensearch.plugin.insights.core.service.categorizer.QueryShape
 import static org.opensearch.plugin.insights.core.service.categorizer.QueryShapeGenerator.MISS_COUNT;
 import static org.opensearch.plugin.insights.core.service.categorizer.QueryShapeGenerator.SIZE_IN_BYTES;
 import static org.opensearch.plugin.insights.core.utils.ExporterReaderUtils.generateLocalIndexDateHash;
+import static org.opensearch.plugin.insights.rules.model.healthStats.QueryInsightsHealthStats.RECORDS_ADMITTED;
+import static org.opensearch.plugin.insights.rules.model.healthStats.QueryInsightsHealthStats.RECORDS_DROPPED_QUEUE_FULL;
+import static org.opensearch.plugin.insights.rules.model.healthStats.QueryInsightsHealthStats.RECORDS_OFFERED;
 
 import java.io.IOException;
 import java.time.Duration;
@@ -50,6 +54,8 @@ import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
 import org.junit.Before;
 import org.opensearch.Version;
 import org.opensearch.action.admin.cluster.state.ClusterStateRequest;
@@ -104,6 +110,7 @@ import org.opensearch.telemetry.metrics.MetricsRegistry;
 import org.opensearch.telemetry.metrics.noop.NoopMetricsRegistry;
 import org.opensearch.telemetry.metrics.tags.Tags;
 import org.opensearch.test.ClusterServiceUtils;
+import org.opensearch.test.MockLogAppender;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.threadpool.ScalingExecutorBuilder;
 import org.opensearch.threadpool.TestThreadPool;
@@ -224,6 +231,86 @@ public class QueryInsightsServiceTests extends OpenSearchTestCase {
             QueryInsightsSettings.DEFAULT_TOP_N_SIZE,
             queryInsightsService.getTopQueriesService(MetricType.LATENCY).getTopQueriesRecords(false, null, null, null, null).size()
         );
+    }
+
+    public void testRecordsDroppedByAFullQueueAreCounted() {
+        // timestamp ahead of now so the records always fall in the current window, even if a window boundary passes mid-test
+        long timestamp = System.currentTimeMillis() + 60_000;
+        SearchQueryRecord record = QueryInsightsTestUtils.generateQueryInsightRecords(1, 1, timestamp, 0).get(0);
+        int dropped = randomIntBetween(1, 10);
+        for (int i = 0; i < QueryInsightsSettings.QUERY_RECORD_QUEUE_CAPACITY + dropped; i++) {
+            queryInsightsService.addRecord(record);
+        }
+        assertCaptureStats(QueryInsightsSettings.QUERY_RECORD_QUEUE_CAPACITY, dropped);
+
+        // After the drain, Top N holds copies of the record. One more copy cannot make Top N and is skipped: that is not a drop.
+        queryInsightsService.drainRecords();
+        assertFalse(queryInsightsService.addRecord(record));
+        assertCaptureStats(QueryInsightsSettings.QUERY_RECORD_QUEUE_CAPACITY, dropped);
+
+        // The drained queue takes a record that can make Top N, and the dropped records stay counted
+        SearchQueryRecord slowerRecord = QueryInsightsTestUtils.generateQueryInsightRecords(1, 1, timestamp, 0).get(0);
+        slowerRecord.getMeasurements().put(MetricType.LATENCY, new Measurement(record.getMeasurement(MetricType.LATENCY).longValue() + 1));
+        assertTrue(queryInsightsService.addRecord(slowerRecord));
+        assertCaptureStats(QueryInsightsSettings.QUERY_RECORD_QUEUE_CAPACITY + 1, dropped);
+    }
+
+    public void testReportOfDroppedRecordsCoversWhatWasDroppedSinceTheLastReport() throws Exception {
+        Counter droppedRecordsCounter = mock(Counter.class);
+        MetricsRegistry metricsRegistry = mock(MetricsRegistry.class);
+        when(metricsRegistry.createCounter(anyString(), anyString(), anyString())).thenAnswer(
+            invocation -> invocation.getArgument(0).toString().contains("query_records_dropped")
+                ? droppedRecordsCounter
+                : mock(Counter.class)
+        );
+        OperationalMetricsCounter.initialize("cluster", metricsRegistry);
+
+        // Nothing was dropped: nothing to report
+        assertDropReport(null);
+
+        SearchQueryRecord record = QueryInsightsTestUtils.generateQueryInsightRecords(1, 1, System.currentTimeMillis(), 0).get(0);
+        int dropped = randomIntBetween(2, 10);
+        int offered = QueryInsightsSettings.QUERY_RECORD_QUEUE_CAPACITY + dropped;
+        for (int i = 0; i < offered; i++) {
+            queryInsightsService.addRecord(record);
+        }
+        assertDropReport("Dropped [" + dropped + "] of [" + offered + "] query records in the last [*");
+        verify(droppedRecordsCounter).add(eq((double) dropped), any(Tags.class));
+
+        // The next report covers only what was dropped since: nothing
+        assertDropReport(null);
+
+        // The queue is still full, so one more record is one more drop, out of one offered since the last report
+        queryInsightsService.addRecord(record);
+        assertDropReport("Dropped [1] of [1] query records in the last [*");
+        verify(droppedRecordsCounter).add(eq(1.0d), any(Tags.class));
+        verifyNoMoreInteractions(droppedRecordsCounter);
+    }
+
+    /** Reports dropped records and checks that it logs a warning that matches the pattern, or no warning if it is null. */
+    private void assertDropReport(String expectedWarning) throws Exception {
+        try (MockLogAppender appender = MockLogAppender.createForLoggers(LogManager.getLogger(QueryInsightsService.class))) {
+            appender.addExpectation(
+                expectedWarning == null
+                    ? new MockLogAppender.UnseenEventExpectation("no warning", QueryInsightsService.class.getName(), Level.WARN, "*")
+                    : new MockLogAppender.SeenEventExpectation(
+                        "dropped records warning",
+                        QueryInsightsService.class.getName(),
+                        Level.WARN,
+                        expectedWarning
+                    )
+            );
+            queryInsightsService.reportDroppedRecords();
+            appender.assertAllExpectationsMatched();
+        }
+    }
+
+    private void assertCaptureStats(long admitted, long dropped) {
+        Map<String, Long> captureStats = queryInsightsService.getHealthStats().getCaptureStats();
+        assertEquals(3, captureStats.size());
+        assertEquals(admitted + dropped, (long) captureStats.get(RECORDS_OFFERED));
+        assertEquals(admitted, (long) captureStats.get(RECORDS_ADMITTED));
+        assertEquals(dropped, (long) captureStats.get(RECORDS_DROPPED_QUEUE_FULL));
     }
 
     public void testDrainRecordsContinuesWhenOneMetricTypeFails() {
@@ -454,8 +541,9 @@ public class QueryInsightsServiceTests extends OpenSearchTestCase {
         } catch (Exception e) {
             fail(String.format(Locale.ROOT, "No exception expected when starting query insights service: %s", e.getMessage()));
         }
-        assertEquals(1, updatedQueryInsightsService.scheduledFutures.size());
-        assertFalse(updatedQueryInsightsService.scheduledFutures.getFirst().isCancelled());
+        // the queue drain and the report of dropped records
+        assertEquals(2, updatedQueryInsightsService.scheduledFutures.size());
+        updatedQueryInsightsService.scheduledFutures.forEach(scheduled -> assertFalse(scheduled.isCancelled()));
         assertNotNull(updatedQueryInsightsService.deleteIndicesScheduledFuture);
         assertFalse(updatedQueryInsightsService.deleteIndicesScheduledFuture.isCancelled());
 
@@ -587,6 +675,7 @@ public class QueryInsightsServiceTests extends OpenSearchTestCase {
         assertTrue(fieldTypeCacheStats.containsKey(EVICTIONS));
         assertTrue(fieldTypeCacheStats.containsKey(HIT_COUNT));
         assertTrue(fieldTypeCacheStats.containsKey(MISS_COUNT));
+        assertEquals(Map.of(RECORDS_OFFERED, 1L, RECORDS_ADMITTED, 1L, RECORDS_DROPPED_QUEUE_FULL, 0L), healthStats.getCaptureStats());
     }
 
     public void testDeleteAllTopNIndices() throws IOException, InterruptedException {

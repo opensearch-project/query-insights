@@ -59,6 +59,7 @@ public class HealthStatsResponseTests extends OpenSearchTestCase {
             threadPool.info(QueryInsightsSettings.QUERY_INSIGHTS_EXECUTOR),
             10,
             new HashMap<>(),
+            new HashMap<>(),
             new HashMap<>()
         );
     }
