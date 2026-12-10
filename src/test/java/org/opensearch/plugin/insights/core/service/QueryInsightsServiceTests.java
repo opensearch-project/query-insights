@@ -287,8 +287,28 @@ public class QueryInsightsServiceTests extends OpenSearchTestCase {
         verifyNoMoreInteractions(droppedRecordsCounter);
     }
 
-    /** Reports dropped records and checks that it logs a warning that matches the pattern, or no warning if it is null. */
+    public void testDroppedRecordsAreReportedWhenTheServiceStops() throws Exception {
+        queryInsightsService.doStart();
+        SearchQueryRecord record = QueryInsightsTestUtils.generateQueryInsightRecords(1, 1, System.currentTimeMillis(), 0).get(0);
+        int dropped = randomIntBetween(1, 10);
+        int offered = QueryInsightsSettings.QUERY_RECORD_QUEUE_CAPACITY + dropped;
+        for (int i = 0; i < offered; i++) {
+            queryInsightsService.addRecord(record);
+        }
+        // The scheduled report is a minute away. Stopping the service reports the drops without waiting for it.
+        assertDropWarning("Dropped [" + dropped + "] of [" + offered + "] query records in the last [*", queryInsightsService::doStop);
+
+        // They are not reported again when the service starts again
+        assertDropWarning(null, queryInsightsService::doStart);
+        queryInsightsService.doStop();
+    }
+
     private void assertDropReport(String expectedWarning) throws Exception {
+        assertDropWarning(expectedWarning, queryInsightsService::reportDroppedRecords);
+    }
+
+    /** Runs the action and checks that it logs a warning that matches the pattern, or no warning if the pattern is null. */
+    private void assertDropWarning(String expectedWarning, Runnable action) throws Exception {
         try (MockLogAppender appender = MockLogAppender.createForLoggers(LogManager.getLogger(QueryInsightsService.class))) {
             appender.addExpectation(
                 expectedWarning == null
@@ -300,7 +320,7 @@ public class QueryInsightsServiceTests extends OpenSearchTestCase {
                         expectedWarning
                     )
             );
-            queryInsightsService.reportDroppedRecords();
+            action.run();
             appender.assertAllExpectationsMatched();
         }
     }

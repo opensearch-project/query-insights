@@ -15,6 +15,7 @@ import static org.opensearch.plugin.insights.core.service.categorizer.QueryShape
 import static org.opensearch.plugin.insights.core.service.categorizer.QueryShapeGenerator.SIZE_IN_BYTES;
 
 import java.io.IOException;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -171,6 +172,8 @@ public class QueryInsightsHealthStats implements ToXContentFragment, Writeable {
         if (out.getVersion().onOrAfter(Version.V_2_19_0)) {
             // The capture stats are sent in the map of the field type cache stats, so the wire format doesn't change.
             // A node on a version that doesn't know their keys skips them when it shows the cache stats.
+            assert Collections.disjoint(fieldTypeCacheStats.keySet(), CAPTURE_STATS_KEYS)
+                : "a field type cache stat has the key of a capture stat";
             final Map<String, Long> stats = new HashMap<>(fieldTypeCacheStats);
             stats.putAll(captureStats);
             out.writeMap(stats, StreamOutput::writeString, StreamOutput::writeLong);

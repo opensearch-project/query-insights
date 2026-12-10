@@ -321,7 +321,8 @@ public class QueryInsightsService extends AbstractLifecycleComponent {
     /**
      * Report the records dropped since the last report, if there are any: log a warning and add them to the
      * {@link OperationalMetric#QUERY_RECORDS_DROPPED} counter. This runs on a schedule, so that a node that drops
-     * many records logs one line per interval and not one line per record.
+     * many records logs one line per interval and not one line per record. It also runs when the service starts
+     * and stops, so that an interval never spans the time the service was stopped.
      */
     synchronized void reportDroppedRecords() {
         final long admitted = recordsAdmitted.count();
@@ -735,6 +736,8 @@ public class QueryInsightsService extends AbstractLifecycleComponent {
                     QueryInsightsSettings.QUERY_INSIGHTS_EXECUTOR
                 )
             );
+            // Start a new report interval, so that the first scheduled report doesn't cover the time before this start
+            reportDroppedRecords();
             scheduledFutures.add(
                 threadPool.scheduleWithFixedDelay(
                     this::reportDroppedRecords,
@@ -769,6 +772,8 @@ public class QueryInsightsService extends AbstractLifecycleComponent {
                 }
             }
         }
+        // Report what was dropped since the last scheduled report: the next one is only after a restart
+        reportDroppedRecords();
 
         finishedQueriesCache.stop();
         childSearchQueue.clear();
