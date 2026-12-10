@@ -45,6 +45,10 @@ public class QueryInsightsSettings {
      */
     public static final TimeValue QUERY_RECORD_QUEUE_DRAIN_INTERVAL = new TimeValue(5, TimeUnit.SECONDS);
     /**
+     * Time interval for reporting the records that were dropped because the record queue was full
+     */
+    public static final TimeValue QUERY_RECORD_DROP_REPORT_INTERVAL = new TimeValue(1, TimeUnit.MINUTES);
+    /**
      * Default Values and Settings
      */
     public static final TimeValue MAX_WINDOW_SIZE = new TimeValue(1, TimeUnit.DAYS);

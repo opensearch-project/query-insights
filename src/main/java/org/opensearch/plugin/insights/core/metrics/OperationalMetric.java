@@ -24,7 +24,8 @@ public enum OperationalMetric {
     REMOTE_REPOSITORY_EXPORTER_EXCEPTIONS("Number of exceptions in Query Insights RemoteRepositoryExporter"),
     REMOTE_REPOSITORY_EXPORTER_UPLOAD_FAILURES("Number of failures when uploading to remote repository"),
     TOP_N_QUERIES_USAGE_COUNT("Number of times the top n queries API is used"),
-    TOP_N_QUERIES_SOURCE_TRUNCATION("Number of times a query source was truncated due to size limit");
+    TOP_N_QUERIES_SOURCE_TRUNCATION("Number of times a query source was truncated due to size limit"),
+    QUERY_RECORDS_DROPPED("Number of query records dropped because the query records queue was full");
 
     private final String description;
 

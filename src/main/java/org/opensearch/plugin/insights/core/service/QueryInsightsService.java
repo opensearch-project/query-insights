@@ -11,6 +11,9 @@ package org.opensearch.plugin.insights.core.service;
 import static org.opensearch.plugin.insights.core.service.TopQueriesService.TOP_QUERIES_EXPORTER_ID;
 import static org.opensearch.plugin.insights.core.service.TopQueriesService.TOP_QUERIES_READER_ID;
 import static org.opensearch.plugin.insights.core.service.TopQueriesService.TOP_QUERIES_REMOTE_EXPORTER_ID;
+import static org.opensearch.plugin.insights.rules.model.healthStats.QueryInsightsHealthStats.RECORDS_ADMITTED;
+import static org.opensearch.plugin.insights.rules.model.healthStats.QueryInsightsHealthStats.RECORDS_DROPPED_QUEUE_FULL;
+import static org.opensearch.plugin.insights.rules.model.healthStats.QueryInsightsHealthStats.RECORDS_OFFERED;
 import static org.opensearch.plugin.insights.settings.QueryInsightsSettings.DEFAULT_GROUPING_TYPE;
 import static org.opensearch.plugin.insights.settings.QueryInsightsSettings.DEFAULT_TOP_N_QUERIES_INDEX_PATTERN;
 import static org.opensearch.plugin.insights.settings.QueryInsightsSettings.QUERY_INSIGHTS_EXECUTOR;
@@ -45,6 +48,7 @@ import org.apache.logging.log4j.Logger;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.inject.Inject;
 import org.opensearch.common.lifecycle.AbstractLifecycleComponent;
+import org.opensearch.common.metrics.CounterMetric;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.common.util.concurrent.FutureUtils;
 import org.opensearch.core.xcontent.NamedXContentRegistry;
@@ -108,6 +112,20 @@ public class QueryInsightsService extends AbstractLifecycleComponent {
      * The internal thread-safe queue to ingest the search query data and subsequently forward to processors
      */
     private final LinkedBlockingQueue<SearchQueryRecord> queryRecordsQueue;
+
+    /**
+     * The records that entered the queue and the records that were dropped because it was full, since this node started
+     */
+    private final CounterMetric recordsAdmitted = new CounterMetric();
+    private final CounterMetric recordsDropped = new CounterMetric();
+
+    /**
+     * What the two counters above held at the last report of dropped records, and when that report ran.
+     * Only {@link #reportDroppedRecords()} reads and writes them.
+     */
+    private long recordsAdmittedAtLastReport;
+    private long recordsDroppedAtLastReport;
+    private long lastDropReportNanos = System.nanoTime();
 
     /**
      * List of references to delayed operations {@link Scheduler.Cancellable} so they can be cancelled when
@@ -269,7 +287,8 @@ public class QueryInsightsService extends AbstractLifecycleComponent {
      * Ingest the query data into in-memory stores
      *
      * @param record the record to ingest
-     * @return true/false
+     * @return true if the record was queued. False if it was skipped because it cannot make the top N queries,
+     * or dropped because the queue was full. A dropped record is counted, see {@link #getHealthStats()}.
      */
     public boolean addRecord(final SearchQueryRecord record) {
         boolean shouldAdd = isSearchQueryMetricsFeatureEnabled() || isGroupingEnabled();
@@ -288,9 +307,47 @@ public class QueryInsightsService extends AbstractLifecycleComponent {
             }
         }
         if (shouldAdd) {
-            return queryRecordsQueue.offer(record);
+            if (queryRecordsQueue.offer(record)) {
+                recordsAdmitted.inc();
+                return true;
+            }
+            // The queue is full and the record is lost. This runs on the search path, so it only counts the record:
+            // reportDroppedRecords logs the loss and adds it to the operational metrics.
+            recordsDropped.inc();
         }
         return false;
+    }
+
+    /**
+     * Report the records dropped since the last report, if there are any: log a warning and add them to the
+     * {@link OperationalMetric#QUERY_RECORDS_DROPPED} counter. This runs on a schedule, so that a node that drops
+     * many records logs one line per interval and not one line per record. It also runs when the service starts
+     * and stops, so that an interval never spans the time the service was stopped.
+     */
+    synchronized void reportDroppedRecords() {
+        final long admitted = recordsAdmitted.count();
+        final long dropped = recordsDropped.count();
+        final long now = System.nanoTime();
+        final long newlyAdmitted = admitted - recordsAdmittedAtLastReport;
+        final long newlyDropped = dropped - recordsDroppedAtLastReport;
+        final TimeValue sinceLastReport = TimeValue.timeValueNanos(now - lastDropReportNanos);
+        recordsAdmittedAtLastReport = admitted;
+        recordsDroppedAtLastReport = dropped;
+        lastDropReportNanos = now;
+        if (newlyDropped > 0) {
+            logger.warn(
+                "Dropped [{}] of [{}] query records in the last [{}] because the query records queue was full (capacity [{}], "
+                    + "drained every [{}]). Top N queries and query metrics from this node may be incomplete. "
+                    + "See [{}] for the totals since the node started.",
+                newlyDropped,
+                newlyAdmitted + newlyDropped,
+                sinceLastReport,
+                QueryInsightsSettings.QUERY_RECORD_QUEUE_CAPACITY,
+                QueryInsightsSettings.QUERY_RECORD_QUEUE_DRAIN_INTERVAL,
+                QueryInsightsSettings.QUERY_INSIGHTS_HEALTH_STATS_URI
+            );
+            OperationalMetricsCounter.getInstance().addToCounter(OperationalMetric.QUERY_RECORDS_DROPPED, newlyDropped);
+        }
     }
 
     /**
@@ -679,6 +736,15 @@ public class QueryInsightsService extends AbstractLifecycleComponent {
                     QueryInsightsSettings.QUERY_INSIGHTS_EXECUTOR
                 )
             );
+            // Start a new report interval, so that the first scheduled report doesn't cover the time before this start
+            reportDroppedRecords();
+            scheduledFutures.add(
+                threadPool.scheduleWithFixedDelay(
+                    this::reportDroppedRecords,
+                    QueryInsightsSettings.QUERY_RECORD_DROP_REPORT_INTERVAL,
+                    QueryInsightsSettings.QUERY_INSIGHTS_EXECUTOR
+                )
+            );
         }
         if (threadPool.scheduler() != null) {
             deleteIndicesScheduledFuture = threadPool.scheduler().scheduleWithFixedDelay(() -> {
@@ -706,6 +772,8 @@ public class QueryInsightsService extends AbstractLifecycleComponent {
                 }
             }
         }
+        // Report what was dropped since the last scheduled report: the next one is only after a restart
+        reportDroppedRecords();
 
         finishedQueriesCache.stop();
         childSearchQueue.clear();
@@ -738,11 +806,14 @@ public class QueryInsightsService extends AbstractLifecycleComponent {
         Map<String, Long> fieldTypeCacheStats = Optional.ofNullable(queryShapeGenerator)
             .map(QueryShapeGenerator::getFieldTypeCacheStats)
             .orElse(Collections.emptyMap());
+        final long admitted = recordsAdmitted.count();
+        final long dropped = recordsDropped.count();
         return new QueryInsightsHealthStats(
             threadPool.info(QUERY_INSIGHTS_EXECUTOR),
             this.queryRecordsQueue.size(),
             topQueriesHealthStatsMap,
-            fieldTypeCacheStats
+            fieldTypeCacheStats,
+            Map.of(RECORDS_OFFERED, admitted + dropped, RECORDS_ADMITTED, admitted, RECORDS_DROPPED_QUEUE_FULL, dropped)
         );
     }
 
