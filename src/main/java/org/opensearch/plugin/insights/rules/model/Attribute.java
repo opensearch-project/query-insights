@@ -82,7 +82,7 @@ public enum Attribute {
     WLM_GROUP_ID,
 
     /**
-     * The cancelled of the search query, often used in live queries.
+     * Whether the search's task was cancelled before the search ended.
      */
     IS_CANCELLED,
 

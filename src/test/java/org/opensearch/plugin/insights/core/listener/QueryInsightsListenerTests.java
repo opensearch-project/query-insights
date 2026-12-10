@@ -54,6 +54,7 @@ import org.opensearch.plugin.insights.core.service.FinishedQueriesCache;
 import org.opensearch.plugin.insights.core.service.QueryInsightsService;
 import org.opensearch.plugin.insights.core.service.TopQueriesService;
 import org.opensearch.plugin.insights.rules.model.Attribute;
+import org.opensearch.plugin.insights.rules.model.FinishedQueryRecord;
 import org.opensearch.plugin.insights.rules.model.MetricType;
 import org.opensearch.plugin.insights.rules.model.SearchQueryRecord;
 import org.opensearch.plugin.insights.settings.QueryInsightsSettings;
@@ -158,6 +159,7 @@ public class QueryInsightsListenerTests extends OpenSearchTestCase {
         Map<String, String> labels = (Map<String, String>) generatedRecord.getAttributes().get(Attribute.LABELS);
         assertEquals("userLabel", labels.get(Task.X_OPAQUE_ID));
         assertEquals(false, generatedRecord.getAttributes().get(Attribute.FAILED));
+        assertEquals(false, generatedRecord.getAttributes().get(Attribute.IS_CANCELLED));
     }
 
     /** Stubs the search phase context for creating a point in time on one index. */
@@ -278,6 +280,55 @@ public class QueryInsightsListenerTests extends OpenSearchTestCase {
         verify(queryInsightsService, times(1)).addRecord(captor.capture());
         SearchQueryRecord generatedRecord = captor.getValue();
         assertEquals(true, generatedRecord.getAttributes().get(Attribute.FAILED));
+        // A search that failed for another reason isn't a cancelled one.
+        assertEquals(false, generatedRecord.getAttributes().get(Attribute.IS_CANCELLED));
+    }
+
+    public void testACancelledSearchThatFailsIsTaggedCancelled() {
+        QueryInsightsListener queryInsightsListener = new QueryInsightsListener(clusterService, queryInsightsService, threadPool);
+        setupValidSearchRequest();
+        searchPhaseContext.getTask().cancel("by user request");
+        ArgumentCaptor<SearchQueryRecord> captor = ArgumentCaptor.forClass(SearchQueryRecord.class);
+
+        queryInsightsListener.onRequestFailure(searchPhaseContext, searchRequestContext);
+
+        verify(queryInsightsService, times(1)).addRecord(captor.capture());
+        SearchQueryRecord generatedRecord = captor.getValue();
+        assertEquals(true, generatedRecord.getAttributes().get(Attribute.IS_CANCELLED));
+        assertEquals(true, generatedRecord.getAttributes().get(Attribute.FAILED));
+        assertTrue(generatedRecord.isCancelled());
+    }
+
+    public void testACancelledSearchThatReturnsPartialResultsIsTaggedCancelled() {
+        // The shards that had answered before the cancellation can still make up a response.
+        QueryInsightsListener queryInsightsListener = new QueryInsightsListener(clusterService, queryInsightsService, threadPool);
+        setupValidSearchRequest();
+        searchPhaseContext.getTask().cancel("by user request");
+        ArgumentCaptor<SearchQueryRecord> captor = ArgumentCaptor.forClass(SearchQueryRecord.class);
+
+        queryInsightsListener.onRequestEnd(searchPhaseContext, searchRequestContext);
+
+        verify(queryInsightsService, times(1)).addRecord(captor.capture());
+        SearchQueryRecord generatedRecord = captor.getValue();
+        assertEquals(true, generatedRecord.getAttributes().get(Attribute.IS_CANCELLED));
+        assertEquals(false, generatedRecord.getAttributes().get(Attribute.FAILED));
+    }
+
+    public void testACancelledSearchIsListedAsCancelledInFinishedQueries() {
+        FinishedQueriesCache cache = new FinishedQueriesCache(clusterService, threadPool);
+        cache.activate();
+        when(queryInsightsService.getFinishedQueriesCache()).thenReturn(cache);
+        QueryInsightsListener queryInsightsListener = new QueryInsightsListener(clusterService, queryInsightsService, threadPool);
+        setupValidSearchRequest();
+        searchPhaseContext.getTask().cancel("by user request");
+
+        queryInsightsListener.onRequestFailure(searchPhaseContext, searchRequestContext);
+
+        List<FinishedQueryRecord> finished = cache.getFinishedQueriesIfActive();
+        assertEquals(1, finished.size());
+        // Before the listener set the attribute, the cache listed it as "failed".
+        assertEquals("cancelled", finished.get(0).getStatus());
+        cache.stop();
     }
 
     public void testConcurrentOnRequestEnd() throws InterruptedException {

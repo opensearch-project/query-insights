@@ -390,6 +390,40 @@ public class SearchQueryRecordTests extends OpenSearchTestCase {
         assertEquals(true, record.getAttributes().get(Attribute.FAILED));
     }
 
+    public void testFromXContentWithIsCancelledField() throws IOException {
+        assertTrue(recordFromXContent(true).isCancelled());
+        assertFalse(recordFromXContent(false).isCancelled());
+        // A record written before the field was set has none.
+        SearchQueryRecord recordWithoutTheField = recordFromXContent(null);
+        assertNull(recordWithoutTheField.getAttributes().get(Attribute.IS_CANCELLED));
+        assertFalse(recordWithoutTheField.isCancelled());
+    }
+
+    private static SearchQueryRecord recordFromXContent(final Boolean isCancelled) throws IOException {
+        XContentBuilder builder = XContentFactory.jsonBuilder();
+        builder.startObject();
+        builder.field("timestamp", 1706574180000L);
+        builder.field("id", "test-id");
+        if (isCancelled != null) {
+            builder.field(SearchQueryRecord.IS_CANCELLED, isCancelled);
+        }
+        builder.startObject("measurements");
+        builder.startObject("latency");
+        builder.field("number", 1L);
+        builder.field("count", 1);
+        builder.field("aggregationType", "NONE");
+        builder.endObject();
+        builder.endObject();
+        builder.endObject();
+
+        XContentParser parser = JsonXContent.jsonXContent.createParser(
+            NamedXContentRegistry.EMPTY,
+            DeprecationHandler.IGNORE_DEPRECATIONS,
+            builder.toString()
+        );
+        return SearchQueryRecord.fromXContent(parser);
+    }
+
     /**
      * Test that all fields added to SearchQueryRecord code are properly mapped in top-queries-record.json.
      * This test validates enum values to ensure mapping completeness independent of test data generation.
