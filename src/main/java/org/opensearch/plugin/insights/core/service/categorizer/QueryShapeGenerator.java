@@ -12,6 +12,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import org.apache.lucene.util.BytesRef;
@@ -112,8 +113,7 @@ public class QueryShapeGenerator implements ClusterStateListener {
         Set<Index> successfulSearchShardIndices
     ) {
         MurmurHash3.Hash128 hashcode = getShapeHashCode(source, showFieldName, showFieldType, successfulSearchShardIndices);
-        String hashAsString = Long.toHexString(hashcode.h1) + Long.toHexString(hashcode.h2);
-        return hashAsString;
+        return hashToString(hashcode);
     }
 
     /**
@@ -125,7 +125,15 @@ public class QueryShapeGenerator implements ClusterStateListener {
     public String getShapeHashCodeAsString(String queryShape) {
         final BytesRef shapeBytes = new BytesRef(queryShape);
         MurmurHash3.Hash128 hashcode = MurmurHash3.hash128(shapeBytes.bytes, 0, shapeBytes.length, 0, new MurmurHash3.Hash128());
-        return Long.toHexString(hashcode.h1) + Long.toHexString(hashcode.h2);
+        return hashToString(hashcode);
+    }
+
+    /**
+     * Renders a 128-bit hash as 32 lowercase hex characters. Each 64-bit half is zero-padded to 16 characters,
+     * so the result always has a fixed length and different halves cannot concatenate to the same string.
+     */
+    private static String hashToString(MurmurHash3.Hash128 hashcode) {
+        return String.format(Locale.ROOT, "%016x%016x", hashcode.h1, hashcode.h2);
     }
 
     /**
