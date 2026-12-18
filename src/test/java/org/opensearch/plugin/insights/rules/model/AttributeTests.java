@@ -9,10 +9,15 @@
 package org.opensearch.plugin.insights.rules.model;
 
 import java.io.IOException;
+import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import org.opensearch.Version;
 import org.opensearch.common.io.stream.BytesStreamOutput;
 import org.opensearch.core.common.io.stream.StreamInput;
+import org.opensearch.core.xcontent.NamedXContentRegistry;
+import org.opensearch.index.query.QueryBuilders;
+import org.opensearch.search.aggregations.AggregationBuilders;
 import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.test.OpenSearchTestCase;
 
@@ -136,6 +141,55 @@ public class AttributeTests extends OpenSearchTestCase {
 
         assertTrue("Should handle invalid JSON gracefully", result instanceof SourceString);
         assertNotNull("Should not be null", result);
+    }
+
+    /**
+     * NamedXContentRegistry.EMPTY cannot parse a query or aggregation clause. Converting such a source for a
+     * node before 3.5 must fall back to an empty source instead of failing.
+     */
+    public void testNewNodeWriteToOldNodeQuerySource() throws IOException {
+        List<String> sources = List.of(
+            new SearchSourceBuilder().query(QueryBuilders.termQuery("user", "alice")).toString(),
+            new SearchSourceBuilder().size(0).aggregation(AggregationBuilders.terms("by_user").field("user")).toString()
+        );
+        for (String source : sources) {
+            assertNull(SourceString.toSearchSourceBuilder(source, NamedXContentRegistry.EMPTY));
+            for (Version version : List.of(Version.V_2_19_0, Version.V_3_0_0, Version.V_3_4_0)) {
+                BytesStreamOutput out = new BytesStreamOutput();
+                out.setVersion(version);
+                Attribute.writeValueTo(out, new SourceString(source));
+                out.writeString("next-field");
+
+                StreamInput in = out.bytes().streamInput();
+                in.setVersion(version);
+                Object result = Attribute.readAttributeValue(in, Attribute.SOURCE);
+                assertEquals(new SearchSourceBuilder().toString(), ((SourceString) result).getValue());
+                assertEquals("next-field", in.readString());
+            }
+        }
+    }
+
+    /**
+     * A record whose source has a query still serializes for a node before 3.5, so the node response
+     * does not fail. The other attributes arrive intact.
+     */
+    public void testRecordWithQuerySourceSerializesToOldNode() throws IOException {
+        String source = new SearchSourceBuilder().query(QueryBuilders.termQuery("user", "alice")).toString();
+        Map<Attribute, Object> attributes = new HashMap<>();
+        attributes.put(Attribute.SOURCE, new SourceString(source));
+        attributes.put(Attribute.NODE_ID, "node-1");
+        SearchQueryRecord record = new SearchQueryRecord(123L, Map.of(MetricType.LATENCY, new Measurement(7L)), attributes, "query-id");
+
+        BytesStreamOutput out = new BytesStreamOutput();
+        out.setVersion(Version.V_3_4_0);
+        record.writeTo(out);
+
+        StreamInput in = out.bytes().streamInput();
+        in.setVersion(Version.V_3_4_0);
+        SearchQueryRecord copy = new SearchQueryRecord(in);
+        assertEquals("node-1", copy.getAttributes().get(Attribute.NODE_ID));
+        assertEquals(new SearchSourceBuilder().toString(), ((SourceString) copy.getAttributes().get(Attribute.SOURCE)).getValue());
+        assertEquals(0, in.available());
     }
 
     public void testWriteEmptyAttributeMap() throws IOException {
