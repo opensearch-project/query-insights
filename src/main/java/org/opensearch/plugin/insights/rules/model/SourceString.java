@@ -57,7 +57,9 @@ public class SourceString implements ToXContent {
                 .createParser(xContentRegistry, LoggingDeprecationHandler.INSTANCE, sourceStr)
         ) {
             return SearchSourceBuilder.fromXContent(parser, false);
-        } catch (IOException e) {
+        } catch (Exception e) {
+            // Parse failures are not only IOExceptions. A query clause parsed with NamedXContentRegistry.EMPTY
+            // throws XContentParseException, which is a RuntimeException.
             return null;
         }
     }
