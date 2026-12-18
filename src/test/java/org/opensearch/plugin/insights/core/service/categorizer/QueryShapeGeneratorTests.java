@@ -27,10 +27,12 @@ import static org.opensearch.index.query.QueryBuilders.termsQuery;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import org.apache.lucene.search.join.ScoreMode;
+import org.apache.lucene.util.BytesRef;
 import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.MappingMetadata;
@@ -814,5 +816,33 @@ public final class QueryShapeGeneratorTests extends OpenSearchTestCase {
         // Compare field data on vs off
         assertNotEquals(defaultHashTrue, defaultHashFalse);
         assertNotEquals(queryHashTrue, queryHashFalse);
+    }
+
+    public void testHashCodeAsStringIsFixedLengthHex() {
+        boolean sawLeadingZeroHalf = false;
+        for (int i = 0; i < 2000; i++) {
+            String shape = "query:\n  term [field" + i + "]\n";
+            String hash = queryShapeGenerator.getShapeHashCodeAsString(shape);
+            assertEquals(32, hash.length());
+            assertTrue(hash.matches("[0-9a-f]{32}"));
+
+            BytesRef shapeBytes = new BytesRef(shape);
+            MurmurHash3.Hash128 expected = MurmurHash3.hash128(shapeBytes.bytes, 0, shapeBytes.length, 0, new MurmurHash3.Hash128());
+            assertEquals(String.format(Locale.ROOT, "%016x%016x", expected.h1, expected.h2), hash);
+
+            sawLeadingZeroHalf |= hash.charAt(0) == '0' || hash.charAt(16) == '0';
+        }
+        assertTrue("inputs should include hashes whose 64-bit halves start with a zero", sawLeadingZeroHalf);
+    }
+
+    public void testHashCodeAsStringForSearchSourceIsFixedLengthHex() {
+        SearchSourceBuilder source = SearchSourceBuilderUtils.createQuerySearchSourceBuilder();
+        String hash = queryShapeGenerator.getShapeHashCodeAsString(source, true, false, successfulSearchShardIndices);
+        assertEquals(32, hash.length());
+        assertTrue(hash.matches("[0-9a-f]{32}"));
+        assertEquals(
+            hash,
+            queryShapeGenerator.getShapeHashCodeAsString(queryShapeGenerator.buildShape(source, true, false, successfulSearchShardIndices))
+        );
     }
 }
