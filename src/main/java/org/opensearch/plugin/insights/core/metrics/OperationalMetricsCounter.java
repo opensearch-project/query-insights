@@ -85,6 +85,17 @@ public final class OperationalMetricsCounter {
         this.incrementCounter(metricName, null);
     }
 
+    /**
+     * Add an amount to the operational metrics counter
+     *
+     * @param metricName name of the metric
+     * @param amount the amount to add
+     */
+    public void addToCounter(OperationalMetric metricName, long amount) {
+        Counter counter = metricCounterMap.computeIfAbsent(metricName, this::createMetricCounter);
+        counter.add(amount, Tags.create().addTag(CLUSTER_NAME_TAG, clusterName));
+    }
+
     private Counter createMetricCounter(OperationalMetric metricName) {
         return metricsRegistry.createCounter(
             PREFIX + metricName.toString().toLowerCase(Locale.ROOT) + ".count",

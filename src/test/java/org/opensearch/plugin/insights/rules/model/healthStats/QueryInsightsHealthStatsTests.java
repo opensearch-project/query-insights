@@ -13,6 +13,9 @@ import static org.opensearch.plugin.insights.core.service.categorizer.QueryShape
 import static org.opensearch.plugin.insights.core.service.categorizer.QueryShapeGenerator.HIT_COUNT;
 import static org.opensearch.plugin.insights.core.service.categorizer.QueryShapeGenerator.MISS_COUNT;
 import static org.opensearch.plugin.insights.core.service.categorizer.QueryShapeGenerator.SIZE_IN_BYTES;
+import static org.opensearch.plugin.insights.rules.model.healthStats.QueryInsightsHealthStats.RECORDS_ADMITTED;
+import static org.opensearch.plugin.insights.rules.model.healthStats.QueryInsightsHealthStats.RECORDS_DROPPED_QUEUE_FULL;
+import static org.opensearch.plugin.insights.rules.model.healthStats.QueryInsightsHealthStats.RECORDS_OFFERED;
 
 import java.io.IOException;
 import java.util.HashMap;
@@ -41,6 +44,7 @@ public class QueryInsightsHealthStatsTests extends OpenSearchTestCase {
     private int queryRecordsQueueSize;
     private Map<MetricType, TopQueriesHealthStats> topQueriesHealthStats;
     private Map<String, Long> fieldTypeCacheStats;
+    private Map<String, Long> captureStats;
 
     @Before
     public void setUpQueryInsightsHealthStats() {
@@ -53,6 +57,7 @@ public class QueryInsightsHealthStatsTests extends OpenSearchTestCase {
         topQueriesHealthStats = new HashMap<>();
         topQueriesHealthStats.put(MetricType.LATENCY, new TopQueriesHealthStats(10, new QueryGrouperHealthStats(20, 15)));
         fieldTypeCacheStats = Map.of(HIT_COUNT, 5L, MISS_COUNT, 3L, EVICTIONS, 1L, ENTRY_COUNT, 4L, SIZE_IN_BYTES, 300L);
+        captureStats = Map.of(RECORDS_OFFERED, 1200L, RECORDS_ADMITTED, 1000L, RECORDS_DROPPED_QUEUE_FULL, 200L);
     }
 
     @Override
@@ -66,12 +71,15 @@ public class QueryInsightsHealthStatsTests extends OpenSearchTestCase {
             threadPoolInfo,
             queryRecordsQueueSize,
             topQueriesHealthStats,
-            fieldTypeCacheStats
+            fieldTypeCacheStats,
+            captureStats
         );
         assertNotNull(healthStats);
         assertEquals(threadPoolInfo, healthStats.getThreadPoolInfo());
         assertEquals(queryRecordsQueueSize, healthStats.getQueryRecordsQueueSize());
         assertEquals(topQueriesHealthStats, healthStats.getTopQueriesHealthStats());
+        assertEquals(fieldTypeCacheStats, healthStats.getFieldTypeCacheStats());
+        assertEquals(captureStats, healthStats.getCaptureStats());
     }
 
     public void testSerialization() throws IOException {
@@ -79,17 +87,43 @@ public class QueryInsightsHealthStatsTests extends OpenSearchTestCase {
             threadPoolInfo,
             queryRecordsQueueSize,
             topQueriesHealthStats,
-            fieldTypeCacheStats
+            fieldTypeCacheStats,
+            captureStats
         );
+        QueryInsightsHealthStats deserializedHealthStats = serializeAndDeserialize(healthStats);
+        assertEquals(healthStats.getQueryRecordsQueueSize(), deserializedHealthStats.getQueryRecordsQueueSize());
+        assertNotNull(deserializedHealthStats.getThreadPoolInfo());
+        assertNotNull(deserializedHealthStats.getTopQueriesHealthStats());
+        // The two kinds of stats share one map on the wire and are told apart again when read
+        assertEquals(fieldTypeCacheStats, deserializedHealthStats.getFieldTypeCacheStats());
+        assertEquals(captureStats, deserializedHealthStats.getCaptureStats());
+    }
+
+    public void testCaptureStatsAreLeftOutForANodeThatDoesNotSendThem() throws IOException {
+        // A node on a version that doesn't count the records sends the field type cache stats only
+        QueryInsightsHealthStats healthStats = serializeAndDeserialize(
+            new QueryInsightsHealthStats(threadPoolInfo, queryRecordsQueueSize, topQueriesHealthStats, fieldTypeCacheStats, Map.of())
+        );
+        assertEquals(fieldTypeCacheStats, healthStats.getFieldTypeCacheStats());
+        assertTrue(healthStats.getCaptureStats().isEmpty());
+
+        XContentBuilder builder = XContentFactory.jsonBuilder();
+        builder.startObject();
+        healthStats.toXContent(builder, ToXContent.EMPTY_PARAMS);
+        builder.endObject();
+        String jsonOutput = builder.toString();
+        assertTrue(jsonOutput.contains("FieldTypeCacheStats"));
+        // Not zeros, which would read as "no records were dropped"
+        assertFalse(jsonOutput.contains("CaptureStats"));
+    }
+
+    private static QueryInsightsHealthStats serializeAndDeserialize(QueryInsightsHealthStats healthStats) throws IOException {
         // Write to StreamOutput
         BytesStreamOutput out = new BytesStreamOutput();
         healthStats.writeTo(out);
         // Read from StreamInput
         StreamInput in = StreamInput.wrap(out.bytes().toBytesRef().bytes);
-        QueryInsightsHealthStats deserializedHealthStats = new QueryInsightsHealthStats(in);
-        assertEquals(healthStats.getQueryRecordsQueueSize(), deserializedHealthStats.getQueryRecordsQueueSize());
-        assertNotNull(deserializedHealthStats.getThreadPoolInfo());
-        assertNotNull(deserializedHealthStats.getTopQueriesHealthStats());
+        return new QueryInsightsHealthStats(in);
     }
 
     public void testToXContent() throws IOException {
@@ -97,7 +131,8 @@ public class QueryInsightsHealthStatsTests extends OpenSearchTestCase {
             threadPoolInfo,
             queryRecordsQueueSize,
             topQueriesHealthStats,
-            fieldTypeCacheStats
+            fieldTypeCacheStats,
+            captureStats
         );
         XContentBuilder builder = XContentFactory.jsonBuilder().prettyPrint();
         builder.startObject();
@@ -130,6 +165,11 @@ public class QueryInsightsHealthStatsTests extends OpenSearchTestCase {
             + "        \"evictions\": 1,\n"
             + "        \"hit_count\": 5,\n"
             + "        \"miss_count\": 3\n"
+            + "    },\n"
+            + "    \"CaptureStats\": {\n"
+            + "        \"records_offered\": 1200,\n"
+            + "        \"records_admitted\": 1000,\n"
+            + "        \"records_dropped_queue_full\": 200\n"
             + "    }\n"
             + "}";
         assertEquals(expectedJson.replaceAll("\\s", ""), jsonOutput.replaceAll("\\s", ""));

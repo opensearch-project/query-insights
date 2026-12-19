@@ -13,6 +13,7 @@ import java.util.Map;
 import org.opensearch.client.Request;
 import org.opensearch.client.Response;
 import org.opensearch.client.ResponseException;
+import org.opensearch.client.RestClient;
 import org.opensearch.plugin.insights.QueryInsightsRestTestCase;
 import org.opensearch.plugin.insights.settings.QueryInsightsSettings;
 
@@ -65,7 +66,21 @@ public class HealthStatsRestIT extends QueryInsightsRestTestCase {
             assertTrue("FieldTypeCacheStats should contain evictions", fieldTypeCacheStats.containsKey("evictions"));
             assertTrue("FieldTypeCacheStats should contain hit_count", fieldTypeCacheStats.containsKey("hit_count"));
             assertTrue("FieldTypeCacheStats should contain miss_count", fieldTypeCacheStats.containsKey("miss_count"));
+
+            // Verify CaptureStats: every record offered to the queue was either admitted or dropped
+            assertTrue("Node stats should contain CaptureStats", nodeStats.containsKey("CaptureStats"));
+            Map<String, Object> captureStats = (Map<String, Object>) nodeStats.get("CaptureStats");
+            assertEquals(
+                "Offered records should be the admitted and the dropped records",
+                recordCount(captureStats, "records_offered"),
+                recordCount(captureStats, "records_admitted") + recordCount(captureStats, "records_dropped_queue_full")
+            );
         }
+    }
+
+    private static long recordCount(Map<String, Object> captureStats, String name) {
+        assertTrue("CaptureStats should contain a number for " + name, captureStats.get(name) instanceof Number);
+        return ((Number) captureStats.get(name)).longValue();
     }
 
     /**
@@ -136,6 +151,7 @@ public class HealthStatsRestIT extends QueryInsightsRestTestCase {
         assertFalse("Response should not be empty", responseMap.isEmpty());
 
         // Verify health stats reflect the enabled top queries
+        long recordsAdmitted = 0;
         for (Map.Entry<String, Object> nodeEntry : responseMap.entrySet()) {
             Map<String, Object> nodeStats = (Map<String, Object>) nodeEntry.getValue();
             Map<String, Object> topQueriesHealthStats = (Map<String, Object>) nodeStats.get("TopQueriesHealthStats");
@@ -149,7 +165,11 @@ public class HealthStatsRestIT extends QueryInsightsRestTestCase {
             // Verify TopQueriesHeapSize is present
             assertTrue("Latency stats should contain TopQueriesHeapSize", latencyStats.containsKey("TopQueriesHeapSize"));
             assertTrue("TopQueriesHeapSize should be a number", latencyStats.get("TopQueriesHeapSize") instanceof Number);
+
+            recordsAdmitted += recordCount((Map<String, Object>) nodeStats.get("CaptureStats"), "records_admitted");
         }
+        // The count is kept since the nodes started, and with Top N enabled at least the first search on a node is queued
+        assertTrue("Searches should be counted as admitted records", recordsAdmitted > 0);
 
         // Cleanup - disable top queries
         updateClusterSettings(this::disableTopQueriesSettings);
@@ -204,6 +224,42 @@ public class HealthStatsRestIT extends QueryInsightsRestTestCase {
 
         // Cleanup - disable all metrics
         updateClusterSettings(this::disableTopQueriesSettings);
+    }
+
+    /**
+     * Test that health stats count the records that are dropped because the records queue is full
+     */
+    public void testHealthStatsCountRecordsDroppedByAFullQueue() throws IOException {
+        // With grouping enabled, every search is offered to the records queue
+        updateClusterSettings(this::defaultTopQueryGroupingSettings);
+        long droppedBefore = totalRecordCount("records_dropped_queue_full");
+
+        // One request with several times more searches than the queue holds: even if the queue is drained while they run,
+        // it cannot take them all
+        StringBuilder searches = new StringBuilder();
+        for (int i = 0; i < 5 * QueryInsightsSettings.QUERY_RECORD_QUEUE_CAPACITY; i++) {
+            searches.append("{\"index\":\"my-index-0\"}\n{\"query\":{\"match_all\":{}},\"size\":0}\n");
+        }
+        Request request = new Request("POST", "/_msearch");
+        request.setJsonEntity(searches.toString());
+        try (RestClient firstNodeClient = getFirstNodeClient()) {
+            assertEquals(200, firstNodeClient.performRequest(request).getStatusLine().getStatusCode());
+        }
+
+        assertTrue("Records should be dropped when the queue is full", totalRecordCount("records_dropped_queue_full") > droppedBefore);
+
+        // Cleanup
+        updateClusterSettings(this::disableTopQueriesSettings);
+    }
+
+    @SuppressWarnings("unchecked")
+    private long totalRecordCount(String name) throws IOException {
+        Response response = client().performRequest(new Request("GET", QueryInsightsSettings.QUERY_INSIGHTS_HEALTH_STATS_URI));
+        long total = 0;
+        for (Object nodeStats : entityAsMap(response).values()) {
+            total += recordCount((Map<String, Object>) ((Map<String, Object>) nodeStats).get("CaptureStats"), name);
+        }
+        return total;
     }
 
     /**

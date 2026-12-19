@@ -40,5 +40,6 @@ public class OperationalMetricsTests extends OpenSearchTestCase {
         assertEquals("REMOTE_REPOSITORY_EXPORTER_UPLOAD_FAILURES", OperationalMetric.REMOTE_REPOSITORY_EXPORTER_UPLOAD_FAILURES.toString());
         assertEquals("TOP_N_QUERIES_USAGE_COUNT", OperationalMetric.TOP_N_QUERIES_USAGE_COUNT.toString());
         assertEquals("TOP_N_QUERIES_SOURCE_TRUNCATION", OperationalMetric.TOP_N_QUERIES_SOURCE_TRUNCATION.toString());
+        assertEquals("QUERY_RECORDS_DROPPED", OperationalMetric.QUERY_RECORDS_DROPPED.toString());
     }
 }
